@@ -15,6 +15,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { IntervalFields, toLocalDatetimeValue } from "@/components/meds/IntervalFields";
+import { localDate } from "@/lib/intervalDoses";
+import { WeeklyHint } from "@/components/meds/WeeklyHint";
 
 const FREQ_OPTIONS = [
     { value: "daily", label: "1× ao dia" },
@@ -40,7 +42,7 @@ export default function NewMedPage() {
         interval_hours: 48,
         first_dose_at: toLocalDatetimeValue(new Date()),
         // period
-        start_date: new Date().toISOString().split("T")[0],
+        start_date: localDate(new Date()),
         end_date: "",
         notes: "",
     });
@@ -237,6 +239,8 @@ export default function NewMedPage() {
                             className="h-12 rounded-xl border-slate-200 bg-white px-4 text-base shadow-sm focus-visible:ring-primary/20 text-slate-800" />
                     </div>
                 </div>
+
+                {form.frequency === "weekly" && <WeeklyHint startDate={form.start_date} />}
 
                 {/* ── Observações ── */}
                 <div className="flex flex-col gap-1.5">

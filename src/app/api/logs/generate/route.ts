@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
 import { handle, HttpError, patientNameFor, requireId, requireMedication } from "@/lib/server/auth";
 import { dosesFromToday, localDate, localTime } from "@/lib/intervalDoses";
-import { format, addDays, parseISO, differenceInDays, max, min } from "date-fns";
+import { format, addDays, parseISO, differenceInCalendarDays, differenceInDays, max, min } from "date-fns";
 
 // Maximum days into the future we'll pre-generate logs for open-ended medications
 const MAX_FUTURE_DAYS = 90;
@@ -27,6 +27,7 @@ interface MedData {
  * Compute the range of dates to generate logs for:
  *   - Start: max(medication.start_date, today)
  *   - End:   min(medication.end_date, today + MAX_FUTURE_DAYS)
+ *   Weekly medications keep only the weekday of start_date.
  *   Returns an array of "yyyy-MM-dd" strings.
  */
 function buildDateRange(medData: MedData): string[] {
@@ -44,9 +45,11 @@ function buildDateRange(medData: MedData): string[] {
     if (endDate < startDate) return [];
 
     const totalDays = differenceInDays(endDate, startDate) + 1;
-    return Array.from({ length: totalDays }, (_, i) =>
-        format(addDays(startDate, i), "yyyy-MM-dd")
-    );
+    const days = Array.from({ length: totalDays }, (_, i) => addDays(startDate, i));
+    const firstDay = parseISO(medData.start_date);
+    return days
+        .filter((day) => medData.frequency !== "weekly" || differenceInCalendarDays(day, firstDay) % 7 === 0)
+        .map((day) => format(day, "yyyy-MM-dd"));
 }
 
 /**
@@ -192,6 +195,8 @@ export const PUT = handle(async (req) => {
     const isInterval = medData.frequency === "interval";
     // Built before any delete: incomplete interval data must not cost existing doses
     const schedule = isInterval ? intervalLogs(medication_id, medData, patientName) : null;
+    const isWeekly = medData.frequency === "weekly";
+    const dates = isInterval ? [] : buildDateRange(medData);
     const newTimesSet = new Set<string>(medData.times);
     const today = localDate(new Date());
 
@@ -216,10 +221,12 @@ export const PUT = handle(async (req) => {
             chunk.forEach((logDoc) => {
                 const log = logDoc.data();
                 const dose = schedule?.get(logDoc.id);
-                // Leaving or staying on an interval: older pending doses are history
-                if ((isInterval || log.scheduled_at) && log.scheduled_date < today) return;
+                // Interval and weekly: older pending doses are history
+                if ((isInterval || isWeekly || log.scheduled_at) && log.scheduled_date < today) return;
 
-                const keep = isInterval ? !!dose : !log.scheduled_at && newTimesSet.has(log.scheduled_time);
+                const keep = isInterval ? !!dose : !log.scheduled_at
+                    && newTimesSet.has(log.scheduled_time)
+                    && (!isWeekly || dates.includes(log.scheduled_date));
                 if (!keep) {
                     syncBatch.delete(logDoc.ref);
                     deleted++;
@@ -252,7 +259,6 @@ export const PUT = handle(async (req) => {
     }
 
     // Create new logs for the full date range (idempotent)
-    const dates = buildDateRange(medData);
     let created = 0;
 
     const BATCH_SIZE = 400;

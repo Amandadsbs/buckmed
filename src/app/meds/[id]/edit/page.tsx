@@ -14,6 +14,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { IntervalFields, toLocalDatetimeValue } from "@/components/meds/IntervalFields";
+import { WeeklyHint } from "@/components/meds/WeeklyHint";
 import { nextDoses } from "@/lib/intervalDoses";
 
 interface MedData {
@@ -257,6 +258,8 @@ export default function EditMedPage() {
                             className="h-12 rounded-xl border-slate-200 bg-white px-4 text-base shadow-sm focus-visible:ring-primary/20 text-slate-800" />
                     </div>
                 </div>
+
+                {form.frequency === "weekly" && <WeeklyHint startDate={form.start_date} />}
 
                 {/* Observações */}
                 <div className="flex flex-col gap-1.5">
