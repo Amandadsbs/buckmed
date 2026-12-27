@@ -13,6 +13,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
+import { IntervalFields, toLocalDatetimeValue } from "@/components/meds/IntervalFields";
+import { nextDoses } from "@/lib/intervalDoses";
 
 interface MedData {
     patient_id: string;
@@ -20,6 +22,8 @@ interface MedData {
     dosage: string;
     frequency: string;
     times: string[];
+    interval_hours: number;
+    first_dose_at: string;   // value of the datetime-local input
     start_date: string;
     end_date?: string;
     notes?: string;
@@ -33,6 +37,7 @@ const FREQ_OPTIONS = [
     { value: "three_times_daily", label: "3× ao dia" },
     { value: "weekly", label: "Semanal" },
     { value: "custom", label: "Personalizado" },
+    { value: "interval", label: "Intervalo de Horas (48h, 72h…)" },
 ];
 
 export default function EditMedPage() {
@@ -47,10 +52,14 @@ export default function EditMedPage() {
         dosage: "",
         frequency: "daily",
         times: ["08:00"],
+        interval_hours: 48,
+        first_dose_at: toLocalDatetimeValue(new Date()),
         start_date: new Date().toISOString().split("T")[0],
         end_date: "",
         notes: "",
     });
+    // Interval as saved in the database, to know whether the schedule was edited
+    const [savedInterval, setSavedInterval] = useState("");
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
@@ -61,7 +70,13 @@ export default function EditMedPage() {
             const snap = await getDoc(doc(db, "medications", id));
             if (!snap.exists()) { router.replace("/meds"); return; }
             const d = snap.data() as MedData;
+            const interval = {
+                interval_hours: Number(d.interval_hours) || 48,
+                first_dose_at: toLocalDatetimeValue(d.first_dose_at ? new Date(d.first_dose_at) : new Date()),
+            };
+            if (d.frequency === "interval" && d.first_dose_at) setSavedInterval(JSON.stringify(interval));
             setForm({
+                ...interval,
                 patient_id: d.patient_id ?? "",
                 name: d.name ?? "",
                 dosage: d.dosage ?? "",
@@ -83,6 +98,8 @@ export default function EditMedPage() {
         });
     }, [profile?.active_group]);
 
+    const isInterval = form.frequency === "interval";
+
     const field = (key: keyof MedData, value: any) => setForm((f) => ({ ...f, [key]: value }));
     const addTime = () => setForm((f) => ({ ...f, times: [...f.times, "12:00"] }));
     const removeTime = (i: number) => setForm((f) => ({ ...f, times: f.times.filter((_, idx) => idx !== i) }));
@@ -91,16 +108,28 @@ export default function EditMedPage() {
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!form.name.trim() || !form.dosage.trim()) { setError("Nome e dosagem são obrigatórios."); return; }
+        if (isInterval && !(form.interval_hours >= 1)) { setError("Informe o intervalo em horas."); return; }
+        if (isInterval && !form.first_dose_at) { setError("Informe a data e o horário da 1ª dose."); return; }
         setSaving(true);
         setError("");
         try {
+            const { interval_hours, first_dose_at } = form;
+            const intervalEdited = JSON.stringify({ interval_hours, first_dose_at }) !== savedInterval;
+
             // 1. Save the updated medication to Firestore
             await updateDoc(doc(db, "medications", id), {
                 patient_id: form.patient_id,
                 name: form.name.trim(),
                 dosage: form.dosage.trim(),
                 frequency: form.frequency,
-                times: form.times,
+                times: isInterval ? [] : form.times,
+                // Untouched schedule keeps next_dose_at, which follows the last dose taken
+                ...(!isInterval && { interval_hours: null, first_dose_at: null, next_dose_at: null }),
+                ...(isInterval && intervalEdited && {
+                    interval_hours,
+                    first_dose_at: new Date(first_dose_at).toISOString(),
+                    next_dose_at: nextDoses(first_dose_at, interval_hours, 1)[0].toISOString(),
+                }),
                 start_date: form.start_date,
                 end_date: form.end_date || null,
                 notes: form.notes?.trim() || null,
@@ -113,6 +142,7 @@ export default function EditMedPage() {
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
                 console.warn("Log sync warning:", err);
+                throw new Error("O medicamento foi salvo, mas as doses não foram atualizadas. Tente salvar de novo.");
             }
 
             router.push(`/meds/${id}`);
@@ -186,8 +216,13 @@ export default function EditMedPage() {
                     </Select>
                 </div>
 
+                {/* Intervalo */}
+                {isInterval && (
+                    <IntervalFields hours={form.interval_hours} firstDoseAt={form.first_dose_at} onChange={field} />
+                )}
+
                 {/* Horários */}
-                <div className="flex flex-col gap-2">
+                {!isInterval && <div className="flex flex-col gap-2">
                     <Label className="text-sm font-semibold text-slate-700">Horários *</Label>
                     <div className="flex flex-col gap-2">
                         {form.times.map((t, i) => (
@@ -207,7 +242,7 @@ export default function EditMedPage() {
                         className="w-full h-11 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-slate-500 flex items-center justify-center gap-2 font-semibold hover:bg-slate-100 transition-colors text-sm">
                         <Plus size={15} /> Adicionar Horário
                     </button>
-                </div>
+                </div>}
 
                 {/* Período */}
                 <div className="grid grid-cols-2 gap-3">
