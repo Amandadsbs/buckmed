@@ -5,9 +5,10 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import {
     doc, getDoc, collection, query,
-    where, getDocs, deleteDoc,
+    where, getDocs,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import { apiJson } from "@/lib/apiFetch";
 import {
     ArrowLeft, Dog, Stethoscope, Pill, Plus,
     Trash2, Loader2, CalendarDays, FileText, Pencil, ChevronRight,
@@ -76,10 +77,19 @@ export default function PatientDetailPage() {
     }, [id, router]);
 
     const handleDelete = async () => {
-        if (!confirm(`Excluir "${patient?.name}"? Esta ação não pode ser desfeita.`)) return;
+        const medsWarning = meds.length > 0
+            ? ` ${meds.length === 1 ? "O remédio cadastrado" : `Os ${meds.length} remédios cadastrados`} e todas as doses, inclusive o histórico, também serão apagados.`
+            : "";
+        if (!confirm(`Excluir "${patient?.name}"?${medsWarning} Esta ação não pode ser desfeita.`)) return;
         setDeleting(true);
-        await deleteDoc(doc(db, "patients", id));
-        router.push("/patients");
+        try {
+            await apiJson("/api/patients/delete", "DELETE", { patient_id: id });
+            router.push("/patients");
+        } catch (err) {
+            console.error("[PatientDetail] Delete error:", err);
+            alert("Não foi possível excluir. Confira a conexão e tente de novo.");
+            setDeleting(false);
+        }
     };
 
     if (loading) {

@@ -15,7 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox";
 import { IntervalFields, toLocalDatetimeValue } from "@/components/meds/IntervalFields";
 import { WeeklyHint } from "@/components/meds/WeeklyHint";
-import { nextDoses } from "@/lib/intervalDoses";
+import { frequencyForTimes, scheduleError, timesForFrequency } from "@/lib/medSchedule";
 
 interface MedData {
     patient_id: string;
@@ -102,15 +102,17 @@ export default function EditMedPage() {
     const isInterval = form.frequency === "interval";
 
     const field = (key: keyof MedData, value: any) => setForm((f) => ({ ...f, [key]: value }));
-    const addTime = () => setForm((f) => ({ ...f, times: [...f.times, "12:00"] }));
-    const removeTime = (i: number) => setForm((f) => ({ ...f, times: f.times.filter((_, idx) => idx !== i) }));
+    const setFrequency = (frequency: string) => setForm((f) => ({ ...f, frequency, times: timesForFrequency(frequency, f.times) }));
+    const setTimes = (times: string[]) => setForm((f) => ({ ...f, times, frequency: frequencyForTimes(f.frequency, times) }));
+    const addTime = () => setTimes([...form.times, "12:00"]);
+    const removeTime = (i: number) => setTimes(form.times.filter((_, idx) => idx !== i));
     const updateTime = (i: number, v: string) => setForm((f) => ({ ...f, times: f.times.map((t, idx) => idx === i ? v : t) }));
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!form.name.trim() || !form.dosage.trim()) { setError("Nome e dosagem são obrigatórios."); return; }
-        if (isInterval && !(form.interval_hours >= 1)) { setError("Informe o intervalo em horas."); return; }
-        if (isInterval && !form.first_dose_at) { setError("Informe a data e o horário da 1ª dose."); return; }
+        const invalid = scheduleError(form);
+        if (invalid) { setError(invalid); return; }
         setSaving(true);
         setError("");
         try {
@@ -124,12 +126,10 @@ export default function EditMedPage() {
                 dosage: form.dosage.trim(),
                 frequency: form.frequency,
                 times: isInterval ? [] : form.times,
-                // Untouched schedule keeps next_dose_at, which follows the last dose taken
-                ...(!isInterval && { interval_hours: null, first_dose_at: null, next_dose_at: null }),
+                ...(!isInterval && { interval_hours: null, first_dose_at: null }),
                 ...(isInterval && intervalEdited && {
                     interval_hours,
                     first_dose_at: new Date(first_dose_at).toISOString(),
-                    next_dose_at: nextDoses(first_dose_at, interval_hours, 1)[0].toISOString(),
                 }),
                 start_date: form.start_date,
                 end_date: form.end_date || null,
@@ -138,11 +138,9 @@ export default function EditMedPage() {
 
             // 2. Sync medication_logs via server-side API (Admin SDK, no permission issues)
             //    PUT syncs: deletes removed times, updates kept times, creates new times
-            const res = await apiFetch("/api/logs/generate", "PUT", { medication_id: id });
+            const res = await apiFetch("/api/logs/generate", "PUT", { medication_id: id }).catch(() => null);
 
-            if (!res.ok) {
-                const err = await res.json().catch(() => ({}));
-                console.warn("Log sync warning:", err);
+            if (!res?.ok) {
                 throw new Error("O medicamento foi salvo, mas as doses não foram atualizadas. Tente salvar de novo.");
             }
 
@@ -207,7 +205,7 @@ export default function EditMedPage() {
                 {/* Frequência */}
                 <div className="flex flex-col gap-1.5">
                     <Label className="text-sm font-semibold text-slate-700">Frequência</Label>
-                    <Select onValueChange={(val) => field("frequency", val)} value={form.frequency}>
+                    <Select onValueChange={setFrequency} value={form.frequency}>
                         <SelectTrigger className="h-12 rounded-xl border-slate-200 bg-white px-4 text-base shadow-sm focus:ring-primary/20">
                             <SelectValue />
                         </SelectTrigger>

@@ -29,6 +29,8 @@ interface AuthContextType {
     user: FirebaseUser | null;
     profile: UserProfile | null;
     loading: boolean;
+    /** The profile could not be read: nothing is known about the group's doses. */
+    profileError: boolean;
     setActiveGroup: (groupId: string) => Promise<void>;
     refreshProfile: () => Promise<void>;
     syncInvites: () => Promise<SyncResult>;
@@ -38,6 +40,7 @@ const AuthContext = createContext<AuthContextType>({
     user: null,
     profile: null,
     loading: true,
+    profileError: false,
     setActiveGroup: async () => { },
     refreshProfile: async () => { },
     syncInvites: async () => "none",
@@ -118,6 +121,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [user, setUser] = useState<FirebaseUser | null>(null);
     const [profile, setProfile] = useState<UserProfile | null>(null);
     const [loading, setLoading] = useState(true);
+    const [profileError, setProfileError] = useState(false);
 
     const [pendingInvites, setPendingInvites] = useState<PendingEmailInvite[]>([]);
     const [isAccepting, setIsAccepting] = useState<string | null>(null);
@@ -137,7 +141,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
             if (fbUser) {
                 setUser(fbUser);
-                const userProfile = await loadOrCreateProfile(fbUser);
+                let userProfile: UserProfile;
+                try {
+                    userProfile = await loadOrCreateProfile(fbUser);
+                } catch (err) {
+                    console.error("[Auth] Error loading profile:", err);
+                    setProfileError(true);
+                    setLoading(false);
+                    return;
+                }
                 setProfile(userProfile);
 
                 if (fbUser.email && fbUser.emailVerified) {
@@ -234,7 +246,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     return (
-        <AuthContext.Provider value={{ user, profile, loading, setActiveGroup, refreshProfile, syncInvites }}>
+        <AuthContext.Provider value={{ user, profile, loading, profileError, setActiveGroup, refreshProfile, syncInvites }}>
             {children}
 
             {/* Modal de Validação Dupla para Convites Pendentes */}

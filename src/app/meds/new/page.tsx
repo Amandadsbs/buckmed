@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { apiFetch } from "@/lib/apiFetch";
 import { useAuth } from "@/components/providers/AuthProvider";
-import { collection, getDocs, addDoc, query, orderBy, serverTimestamp, where } from "firebase/firestore";
+import { collection, doc, getDocs, setDoc, query, orderBy, serverTimestamp, where } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
 import { Patient } from "@/types";
 import { ArrowLeft, Loader2, Plus, Trash2, Calendar } from "lucide-react";
@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox";
 import { IntervalFields, toLocalDatetimeValue } from "@/components/meds/IntervalFields";
 import { localDate } from "@/lib/intervalDoses";
+import { frequencyForTimes, scheduleError, timesForFrequency } from "@/lib/medSchedule";
 import { WeeklyHint } from "@/components/meds/WeeklyHint";
 
 const FREQ_OPTIONS = [
@@ -49,6 +50,8 @@ export default function NewMedPage() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState("");
     const [syncCalendar, setSyncCalendar] = useState(false);
+    // Same document on every attempt: saving again after a failure must not add a second medication
+    const medId = useRef("");
 
     const isInterval = form.frequency === "interval";
 
@@ -65,8 +68,10 @@ export default function NewMedPage() {
     const field = (key: keyof typeof form, value: any) =>
         setForm((f) => ({ ...f, [key]: value }));
 
-    const addTime = () => setForm((f) => ({ ...f, times: [...f.times, "12:00"] }));
-    const removeTime = (i: number) => setForm((f) => ({ ...f, times: f.times.filter((_, idx) => idx !== i) }));
+    const setFrequency = (frequency: string) => setForm((f) => ({ ...f, frequency, times: timesForFrequency(frequency, f.times) }));
+    const setTimes = (times: string[]) => setForm((f) => ({ ...f, times, frequency: frequencyForTimes(f.frequency, times) }));
+    const addTime = () => setTimes([...form.times, "12:00"]);
+    const removeTime = (i: number) => setTimes(form.times.filter((_, idx) => idx !== i));
     const updateTime = (i: number, v: string) => setForm((f) => ({ ...f, times: f.times.map((t, idx) => (idx === i ? v : t)) }));
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -79,21 +84,17 @@ export default function NewMedPage() {
             setError("Nenhum grupo ativo.");
             return;
         }
-        if (isInterval && (!form.interval_hours || form.interval_hours < 1)) {
-            setError("Informe o intervalo em horas.");
+        const invalid = scheduleError(form);
+        if (invalid) {
+            setError(invalid);
             return;
         }
         setLoading(true);
         setError("");
 
         try {
-            // Calculate first next_dose_at for interval meds
-            const firstDoseDate = isInterval ? new Date(form.first_dose_at) : null;
-            const nextDoseAt = firstDoseDate
-                ? new Date(firstDoseDate.getTime() + form.interval_hours * 3_600_000).toISOString()
-                : null;
-
-            const ref = await addDoc(collection(db, "medications"), {
+            medId.current ||= doc(collection(db, "medications")).id;
+            await setDoc(doc(db, "medications", medId.current), {
                 group_id: profile.active_group,
                 patient_id: form.patient_id,
                 name: form.name.trim(),
@@ -104,8 +105,6 @@ export default function NewMedPage() {
                 // Interval-type fields
                 interval_hours: isInterval ? Number(form.interval_hours) : null,
                 first_dose_at: isInterval ? new Date(form.first_dose_at).toISOString() : null,
-                next_dose_at: nextDoseAt,
-                last_taken_at: null,
                 // Period
                 start_date: form.start_date,
                 end_date: form.end_date || null,
@@ -113,12 +112,15 @@ export default function NewMedPage() {
                 created_at: serverTimestamp(),
             });
 
-            if (syncCalendar) {
-                await apiFetch("/api/calendar/sync", "POST", { medication_id: ref.id });
+            // PUT also fixes the doses of an earlier attempt that stopped halfway
+            const res = await apiFetch("/api/logs/generate", "PUT", { medication_id: medId.current }).catch(() => null);
+            if (!res?.ok) {
+                throw new Error("O medicamento foi salvo, mas as doses ainda não foram criadas. Toque em salvar de novo.");
             }
 
-            // Generate logs — interval meds handled server-side without a times[] loop
-            await apiFetch("/api/logs/generate", "POST", { medication_id: ref.id });
+            if (syncCalendar) {
+                await apiFetch("/api/calendar/sync", "POST", { medication_id: medId.current }).catch(() => null);
+            }
 
             router.push("/meds");
         } catch (err: any) {
@@ -180,7 +182,7 @@ export default function NewMedPage() {
                 {/* ── Frequência ── */}
                 <div className="flex flex-col gap-1.5">
                     <Label className="text-sm font-semibold text-slate-700">Frequência</Label>
-                    <Select onValueChange={(val) => field("frequency", val)} value={form.frequency}>
+                    <Select onValueChange={setFrequency} value={form.frequency}>
                         <SelectTrigger className="h-12 rounded-xl border-slate-200 bg-white px-4 text-base shadow-sm focus:ring-primary/20">
                             <SelectValue />
                         </SelectTrigger>

@@ -34,66 +34,86 @@ interface FcmToken {
     updated_at: admin.firestore.Timestamp;
 }
 
+// ─── Due reminders ────────────────────────────────────────────────────────────
+// Same rules as src/app/api/cron/notify/route.ts, which this package cannot import.
+
+const TIME_ZONE = "America/Sao_Paulo";
+const dateFormat = new Intl.DateTimeFormat("sv-SE", { timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" });
+const timeFormat = new Intl.DateTimeFormat("sv-SE", { timeZone: TIME_ZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const localDate = (d: Date) => dateFormat.format(d);
+const localTime = (d: Date) => timeFormat.format(d);
+
+// Doses due in the last hour that nobody was told about yet are still sent, so a
+// late or less frequent cron does not lose reminders.
+const LOOKBACK_MINUTES = 60;
+// Firestore limits an "in" filter to 30 values
+const IN_LIMIT = 30;
+
+/** Local times ("HH:MM") of the last minutes, grouped by local date. */
+function recentSlots(now = new Date()): Map<string, string[]> {
+    const slots = new Map<string, string[]>();
+    for (let i = 0; i < LOOKBACK_MINUTES; i++) {
+        const minute = new Date(now.getTime() - i * 60_000);
+        const date = localDate(minute);
+        slots.set(date, [...(slots.get(date) ?? []), localTime(minute)]);
+    }
+    return slots;
+}
+
+async function findDueLogs(): Promise<admin.firestore.QueryDocumentSnapshot[]> {
+    const queries = [...recentSlots()].flatMap(([date, times]) => {
+        const chunks = [];
+        for (let i = 0; i < times.length; i += IN_LIMIT) {
+            chunks.push(
+                db.collection("medication_logs")
+                    .where("scheduled_date", "==", date)
+                    .where("scheduled_time", "in", times.slice(i, i + IN_LIMIT))
+                    .where("completed_at", "==", null)
+                    .get()
+            );
+        }
+        return chunks;
+    });
+    return (await Promise.all(queries)).flatMap((snap) => snap.docs).filter((d) => !d.data().notified_at);
+}
+
+/** Reserves the reminder of a dose. False when it was given or already announced meanwhile. */
+function claimReminder(ref: admin.firestore.DocumentReference): Promise<boolean> {
+    return db.runTransaction(async (tx) => {
+        const log = (await tx.get(ref)).data();
+        if (!log || log.completed_at || log.notified_at) return false;
+        tx.update(ref, { notified_at: new Date().toISOString() });
+        return true;
+    });
+}
+
 // ─── Scheduled Push Notification Function ─────────────────────────────────────
 /**
  * `sendMedicationReminders`
  *
- * Runs every 30 minutes via Cloud Scheduler (cron).
- * Finds all medication logs due RIGHT NOW (scheduled_date = today AND
- * scheduled_time = current HH:MM AND completed_at = null).
+ * Runs every minute via Cloud Scheduler (cron).
+ * Finds the pending medication logs that became due in the last hour and were
+ * not announced yet (`notified_at`), so a late run does not lose reminders.
  * Then pushes FCM notifications to the devices of each log's care group.
  *
  * Memory: 256MB  Timeout: 60s  Region: us-central1
  */
 export const sendMedicationReminders = onSchedule(
     {
-        // Run every 30 minutes
-        schedule: "*/30 * * * *",
+        // Every minute, as the notifications screen promises
+        schedule: "* * * * *",
         timeZone: "America/Sao_Paulo", // Update to your local timezone
         region: "us-central1",
         memory: "256MiB",
         timeoutSeconds: 60,
     },
     async (_event) => {
-        const now = new Date();
-        const TZ = "America/Sao_Paulo";
+        // ── 1. Pending logs that became due and were not announced yet ───────
+        const dueLogs = await findDueLogs();
 
-        // Convert `now` to Brasília local time using Intl API (no external deps)
-        // scheduled_time and scheduled_date are stored in local time, NOT UTC.
-        const localDateStr = new Intl.DateTimeFormat("sv-SE", {
-            timeZone: TZ,
-            year: "numeric",
-            month: "2-digit",
-            day: "2-digit",
-        }).format(now); // → "YYYY-MM-DD"
+        if (dueLogs.length === 0) return;
 
-        const localTimeStr = new Intl.DateTimeFormat("sv-SE", {
-            timeZone: TZ,
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-        }).format(now); // → "HH:MM"
-
-        // "sv-SE" locale sometimes returns "24:MM" for midnight — normalise
-        const today = localDateStr;
-        const currentTime = localTimeStr === "24:00" ? "00:00" : localTimeStr;
-
-        logger.info(`[sendMedicationReminders] Checking at ${today} ${currentTime} (${TZ})`);
-
-        // ── 1. Query pending logs due at this exact minute ───────────────────
-        const logsSnap = await db
-            .collection("medication_logs")
-            .where("scheduled_date", "==", today)
-            .where("scheduled_time", "==", currentTime)
-            .where("completed_at", "==", null)
-            .get();
-
-        if (logsSnap.empty) {
-            logger.info("[sendMedicationReminders] No logs due. Exiting.");
-            return;
-        }
-
-        logger.info(`[sendMedicationReminders] Found ${logsSnap.size} due log(s).`);
+        logger.info(`[sendMedicationReminders] Found ${dueLogs.length} due log(s).`);
 
         // ── 2. Fetch all registered FCM tokens ───────────────────────────────
         const tokensSnap = await db.collection("fcm_tokens").get();
@@ -105,7 +125,7 @@ export const sendMedicationReminders = onSchedule(
 
         // A token only counts for groups its owner belongs to
         const tokensByGroup = new Map<string, string[]>();
-        const groupIds = new Set(logsSnap.docs.map((d) => (d.data() as MedicationLog).group_id).filter(Boolean));
+        const groupIds = new Set(dueLogs.map((d) => (d.data() as MedicationLog).group_id).filter(Boolean));
         for (const groupId of groupIds) {
             const group = (await db.collection("care_groups").doc(groupId).get()).data();
             const members = new Set<string>([...(group?.members ?? []), group?.admin_id].filter(Boolean));
@@ -122,19 +142,19 @@ export const sendMedicationReminders = onSchedule(
         let totalSent = 0;
         let totalFailed = 0;
 
-        for (const logDoc of logsSnap.docs) {
+        for (const logDoc of dueLogs) {
             const log = logDoc.data() as MedicationLog;
             const tokens = tokensByGroup.get(log.group_id) ?? [];
-            if (tokens.length === 0) continue;
-            const medName = log.medication?.name ?? "Medication";
+            if (tokens.length === 0 || !(await claimReminder(logDoc.ref))) continue;
+            const medName = log.medication?.name ?? "Medicamento";
             const dosage = log.medication?.dosage ?? "";
-            const patientName = log.medication?.patient?.name ?? "the patient";
+            const patientName = log.medication?.patient?.name ?? "o paciente";
 
             const message: admin.messaging.MulticastMessage = {
                 tokens,
                 notification: {
-                    title: `💊 Time for ${medName}`,
-                    body: `Give ${dosage} of ${medName} to ${patientName} now.`,
+                    title: `💊 Hora do remédio: ${medName}`,
+                    body: `Dar ${dosage} de ${medName} para ${patientName}. Horário: ${log.scheduled_time}.`,
                 },
                 data: {
                     url: "/today",
@@ -173,7 +193,17 @@ export const sendMedicationReminders = onSchedule(
                 },
             };
 
-            const response = await messaging.sendEachForMulticast(message);
+            // Nobody received it: free the reminder for the next run
+            const release = () => logDoc.ref.update({ notified_at: null }).catch(() => undefined);
+            let response: admin.messaging.BatchResponse;
+            try {
+                response = await messaging.sendEachForMulticast(message);
+            } catch (err) {
+                logger.error("[sendMedicationReminders] Send error:", err);
+                await release();
+                continue;
+            }
+            if (response.successCount === 0) await release();
             totalSent += response.successCount;
             totalFailed += response.failureCount;
 

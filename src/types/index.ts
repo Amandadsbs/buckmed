@@ -24,13 +24,11 @@ export type Medication = {
     group_id?: string;
     name: string;
     dosage: string;
-    /** Daily-style frequencies use `times[]`. Interval uses `interval_hours` + `next_dose_at`. */
+    /** Daily-style frequencies use `times[]`. Interval uses `interval_hours` + `first_dose_at`. */
     frequency: "daily" | "twice_daily" | "three_times_daily" | "weekly" | "custom" | "interval";
     times: string[];          // HH:MM array — used when frequency !== 'interval'
     interval_hours?: number;  // e.g. 48, 72  — used when frequency === 'interval'
     first_dose_at?: string;   // ISO datetime for the very first dose of an interval med
-    next_dose_at?: string;    // ISO datetime — when the next dose is due
-    last_taken_at?: string;   // ISO datetime — last time dose was marked done
     start_date: string;
     end_date?: string;
     notes?: string;
@@ -44,6 +42,7 @@ export type MedicationLog = {
     caregiver_id: string;
     scheduled_date: string; // YYYY-MM-DD
     scheduled_time: string; // HH:MM
+    scheduled_at?: string;  // exact ISO datetime, only for interval meds
     completed_at: string | null;
     created_at: string;
     medication?: Medication;

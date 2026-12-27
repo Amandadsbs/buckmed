@@ -6,6 +6,8 @@ import Link from "next/link";
 import { doc, getDoc } from "firebase/firestore";
 import { apiFetch } from "@/lib/apiFetch";
 import { db } from "@/lib/firebase/client";
+import { localDate } from "@/lib/intervalDoses";
+import { nextPendingDose } from "@/lib/nextDose";
 import { ArrowLeft, Pill, Trash2, Loader2, Clock, CalendarDays, FileText, User, Pencil } from "lucide-react";
 
 interface Medication {
@@ -15,7 +17,6 @@ interface Medication {
     frequency: string;
     times: string[];
     interval_hours?: number;
-    next_dose_at?: string;
     first_dose_at?: string;
     start_date: string;
     end_date?: string;
@@ -40,6 +41,7 @@ export default function MedDetailPage() {
 
     const [med, setMed] = useState<Medication | null>(null);
     const [patientName, setPatientName] = useState<string>("");
+    const [nextDose, setNextDose] = useState<Date | null>(null);
     const [loading, setLoading] = useState(true);
     const [deleting, setDeleting] = useState(false);
 
@@ -51,6 +53,12 @@ export default function MedDetailPage() {
                 if (!medSnap.exists()) { router.replace("/meds"); return; }
                 const medData = { id: medSnap.id, ...medSnap.data() } as Medication;
                 setMed(medData);
+
+                if (medData.frequency === "interval") {
+                    // From the start of today, so that a late dose still counts as the next one
+                    const startOfToday = new Date(`${localDate(new Date())}T00:00:00-03:00`);
+                    setNextDose(await nextPendingDose(medData, startOfToday, 30).catch(() => null));
+                }
 
                 if (medData.patient_id) {
                     const pSnap = await getDoc(doc(db, "patients", medData.patient_id));
@@ -164,7 +172,7 @@ export default function MedDetailPage() {
                     </div>
 
                     {/* Next dose for interval meds */}
-                    {med.frequency === "interval" && med.next_dose_at && (
+                    {nextDose && (
                         <div className="flex items-center gap-3">
                             <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center shrink-0">
                                 <Clock size={14} className="text-indigo-400" />
@@ -172,10 +180,11 @@ export default function MedDetailPage() {
                             <div className="flex-1">
                                 <p className="text-xs text-slate-400 m-0">Próxima dose</p>
                                 <p className="text-sm font-bold text-indigo-700 m-0">
-                                    {new Date(med.next_dose_at).toLocaleString("pt-BR", {
+                                    {nextDose.toLocaleString("pt-BR", {
                                         day: "2-digit", month: "2-digit",
                                         hour: "2-digit", minute: "2-digit",
                                     })}
+                                    {nextDose < new Date() && " (atrasada)"}
                                 </p>
                             </div>
                         </div>

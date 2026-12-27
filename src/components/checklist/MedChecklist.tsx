@@ -1,11 +1,14 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
+import Link from "next/link";
 import {
     collection, query, where, onSnapshot,
-    runTransaction, doc, orderBy, updateDoc,
+    runTransaction, doc,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import { apiJson } from "@/lib/apiFetch";
+import { nextPendingDose } from "@/lib/nextDose";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { MedicationLog, Medication, Patient } from "@/types";
 import { CheckCircle2, Clock, Loader2, AlertCircle, Pill } from "lucide-react";
@@ -16,24 +19,83 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 
 const DEMO_CAREGIVER_ID = "demo-caregiver-001";
-const DEMO_CAREGIVER_NAME = "Você";
+
+// Without an answer after this long, the screen says so instead of waiting
+const SLOW_MS = 8000;
 
 type EnrichedLog = MedicationLog & {
     medication: Medication & { patient: Patient };
     completedByName?: string;
+    nextDoseAt?: Date | null;   // dose after this one, only for interval meds
 };
 
 export default function MedChecklist() {
-    const { profile, user } = useAuth();
+    const { profile, user, profileError } = useAuth();
 
-    const [selectedDate, setSelectedDate] = useState(new Date());
+    const [today, setToday] = useState(() => new Date());
+    const todayRef = useRef(today);
+    const [selectedDate, setSelectedDate] = useState(today);
     const dateStr = format(selectedDate, "yyyy-MM-dd");
+    const todayStr = format(today, "yyyy-MM-dd");
 
     const [logs, setLogs] = useState<EnrichedLog[]>([]);
     const [loading, setLoading] = useState(true);
     const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
     const [isOffline, setIsOffline] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [actionError, setActionError] = useState<string | null>(null);
+
+    // "Tudo em dia!" is only said when the server answered: these track what is known
+    const [confirmed, setConfirmed] = useState(false);
+    const [doseCheck, setDoseCheck] = useState<"pending" | "ok" | "failed">("pending");
+    const [incompleteMeds, setIncompleteMeds] = useState<string[]>([]);
+    const [slow, setSlow] = useState(false);
+    const [attempt, setAttempt] = useState(0);
+    const waiting = !confirmed || doseCheck === "pending";
+
+    useEffect(() => {
+        if (!waiting) { setSlow(false); return; }
+        const timer = setTimeout(() => setSlow(true), SLOW_MS);
+        return () => clearTimeout(timer);
+    }, [waiting, dateStr, attempt]);
+
+    // App left open overnight: move on to the new day
+    useEffect(() => {
+        const checkDay = () => {
+            const now = new Date();
+            const previous = todayRef.current;
+            if (isSameDay(previous, now)) return;
+            todayRef.current = now;
+            setToday(now);
+            setSelectedDate((selected) => (isSameDay(selected, previous) ? now : selected));
+        };
+        const timer = setInterval(checkDay, 30_000);
+        document.addEventListener("visibilitychange", checkDay);
+        window.addEventListener("focus", checkDay);
+        return () => {
+            clearInterval(timer);
+            document.removeEventListener("visibilitychange", checkDay);
+            window.removeEventListener("focus", checkDay);
+        };
+    }, []);
+
+    // Continuous medications get their next doses here, even without the cron
+    useEffect(() => {
+        if (!profile?.active_group) return;
+        let active = true;
+        setDoseCheck("pending");
+        apiJson<{ failed: string[] }>("/api/logs/ensure", "POST", { group_id: profile.active_group })
+            .then(({ failed }) => {
+                if (!active) return;
+                setIncompleteMeds(failed);
+                setDoseCheck("ok");
+            })
+            .catch((err) => {
+                console.error("[MedChecklist] Dose check failed:", err);
+                if (active) setDoseCheck("failed");
+            });
+        return () => { active = false; };
+    }, [profile?.active_group, todayStr, attempt]);
 
     useEffect(() => {
         setIsOffline(!navigator.onLine);
@@ -48,14 +110,13 @@ export default function MedChecklist() {
     }, []);
 
     useEffect(() => {
-        if (!profile?.active_group) {
-            setLoading(false);
-            setLogs([]);
-            return;
-        }
+        if (!profile?.active_group) return;
 
+        let latest = 0;   // answers may finish out of order: only the last one counts
         setLoading(true);
+        setConfirmed(false);
         setError(null);
+        setLogs([]);
 
         const q = query(
             collection(db, "medication_logs"),
@@ -65,7 +126,13 @@ export default function MedChecklist() {
 
         const unsubscribe = onSnapshot(
             q,
+            { includeMetadataChanges: true },
             async (snapshot) => {
+                const current = ++latest;
+                const fromServer = !snapshot.metadata.fromCache;
+                // An empty local copy proves nothing
+                if (!fromServer && snapshot.empty) { setConfirmed(false); return; }
+
                 const rawLogs = snapshot.docs.map((d) => ({
                     id: d.id,
                     ...(d.data() as Omit<EnrichedLog, "id">),
@@ -75,15 +142,19 @@ export default function MedChecklist() {
                 // Collect unique medication IDs referenced by today's logs
                 const medIds = [...new Set(rawLogs.map((l) => l.medication_id).filter(Boolean))];
                 const validMedIds = new Set<string>();
+                const meds = new Map<string, Medication>();
                 await Promise.all(
                     medIds.map(async (medId) => {
                         try {
                             const { getDoc: gd, doc: fd } = await import("firebase/firestore");
                             const snap = await gd(fd(db, "medications", medId));
-                            if (snap.exists()) validMedIds.add(medId);
+                            if (!snap.exists()) return;
+                            meds.set(medId, { ...(snap.data() as Medication), id: medId });
                         } catch (e) {
-                            console.warn("[MedChecklist] Missing permission or error for medication", medId, e);
+                            // Could not check: better to show the dose than to hide it
+                            console.warn("[MedChecklist] Could not read medication", medId, e);
                         }
+                        validMedIds.add(medId);
                     })
                 );
                 // Keep only logs whose medication still exists
@@ -120,19 +191,32 @@ export default function MedChecklist() {
                     })
                 );
 
-                enriched.sort((a, b) => a.scheduled_time.localeCompare(b.scheduled_time));
-                setLogs(enriched as EnrichedLog[]);
+                const withNext = await Promise.all(
+                    enriched.map(async (log) => {
+                        const med = meds.get(log.medication_id);
+                        if (med?.frequency !== "interval" || !log.scheduled_at) return log;
+                        const after = new Date(Date.parse(log.scheduled_at) + 1);
+                        const nextDoseAt = await nextPendingDose(med, after, 3).catch(() => null);
+                        return { ...log, nextDoseAt };
+                    })
+                );
+                if (current !== latest) return;
+
+                withNext.sort((a, b) => a.scheduled_time.localeCompare(b.scheduled_time));
+                setLogs(withNext as EnrichedLog[]);
+                setConfirmed(fromServer);
+                setError(null);
                 setLoading(false);
             },
             (err) => {
                 console.error("[MedChecklist] Firestore error:", err);
-                setError(err.message);
+                setError("Não foi possível carregar as doses.");
                 setLoading(false);
             }
         );
 
-        return () => unsubscribe();
-    }, [dateStr, profile?.active_group]);
+        return () => { latest = -1; unsubscribe(); };
+    }, [dateStr, profile?.active_group, attempt]);
 
     const handleToggleDone = async (log: EnrichedLog, currentlyDone: boolean) => {
         if (pendingIds.has(log.id) || isOffline) return;
@@ -141,6 +225,7 @@ export default function MedChecklist() {
         if (currentlyDone && log.caregiver_id !== DEMO_CAREGIVER_ID && log.caregiver_id !== user?.uid) return;
 
         setPendingIds((prev) => new Set(prev).add(log.id));
+        setActionError(null);
 
         try {
             const logRef = doc(db, "medication_logs", log.id);
@@ -164,19 +249,11 @@ export default function MedChecklist() {
                     });
                 }
             });
-
-            // For interval medications: update next_dose_at on the medication doc
-            const med = log.medication as any;
-            if (!currentlyDone && med?.frequency === "interval" && med?.interval_hours) {
-                const nextDose = new Date(now.getTime() + Number(med.interval_hours) * 3_600_000);
-                await updateDoc(doc(db, "medications", log.medication_id), {
-                    last_taken_at: now.toISOString(),
-                    next_dose_at: nextDose.toISOString(),
-                });
-            }
-
         } catch (err: any) {
-            if (err.message !== "JA_CONCLUIDO") setError(err.message);
+            if (err.message !== "JA_CONCLUIDO") {
+                console.error("[MedChecklist] Toggle error:", err);
+                setActionError(`Não foi possível ${currentlyDone ? "desmarcar" : "marcar"} ${log.medication?.name}. Confira a conexão e tente de novo.`);
+            }
         } finally {
             setPendingIds((prev) => { const s = new Set(prev); s.delete(log.id); return s; });
         }
@@ -194,7 +271,7 @@ export default function MedChecklist() {
     const totalCount = logs.length;
 
     // Gerar dias carrossel
-    const carouselDays = Array.from({ length: 7 }).map((_, i) => addDays(new Date(), i - 3));
+    const carouselDays = Array.from({ length: 7 }).map((_, i) => addDays(today, i - 3));
 
     const userName = user?.displayName ? user.displayName.split(" ")[0] : "Usuário";
 
@@ -204,7 +281,26 @@ export default function MedChecklist() {
     if (currentHour >= 12 && currentHour < 18) greeting = "Boa tarde";
     else if (currentHour >= 18) greeting = "Boa noite";
 
-    if (loading) {
+    // Nothing to show yet, and nothing can be affirmed
+    const problem = profileError || !!error || doseCheck === "failed" || (slow && waiting);
+    const stillLoading = totalCount === 0 && (loading || doseCheck === "pending");
+
+    const retry = () => {
+        if (profileError) window.location.reload();
+        else { setSlow(false); setAttempt((n) => n + 1); }
+    };
+
+    if (profile && !profile.active_group) {
+        return (
+            <div className="page-container flex flex-col items-center text-center pt-20 px-4">
+                <h2 className="text-lg font-bold text-slate-800">Você ainda não faz parte de um grupo</h2>
+                <p className="text-slate-500 text-sm mt-1 mb-5">Crie um grupo ou aceite um convite para ver os medicamentos.</p>
+                <Link href="/welcome" className="h-12 px-6 rounded-full bg-primary text-white font-bold flex items-center">Continuar</Link>
+            </div>
+        );
+    }
+
+    if (stillLoading && !problem) {
         return (
             <div className="page-container" style={{ paddingBottom: "100px" }}>
                 <div className="skeleton" style={{ height: "80px", marginBottom: "1.5rem" }} />
@@ -269,16 +365,41 @@ export default function MedChecklist() {
                 </div>
             )}
 
-            {/* ── Erro ── */}
-            {error && (
-                <div className="bg-rose-50 border border-rose-200 text-rose-600 px-4 py-3 rounded-2xl mb-6 mx-2 flex items-center gap-2">
-                    <AlertCircle size={18} />
-                    <span className="text-sm font-medium">{error}</span>
+            {/* ── Erro ao marcar ── */}
+            {actionError && (
+                <div role="alert" className="bg-rose-50 border border-rose-200 text-rose-600 px-4 py-3 rounded-2xl mb-6 mx-2 flex items-center gap-2">
+                    <AlertCircle size={18} className="shrink-0" />
+                    <span className="text-sm font-medium">{actionError}</span>
+                </div>
+            )}
+
+            {/* ── Sem resposta do servidor ── */}
+            {problem && (
+                <div role="alert" className="bg-amber-50 border border-amber-200 text-amber-800 px-4 py-4 rounded-2xl mb-6 mx-2">
+                    <p className="font-bold text-sm flex items-center gap-2 m-0">
+                        <AlertCircle size={18} className="shrink-0" />
+                        {totalCount === 0 ? "Não consegui carregar os medicamentos" : "Esta lista pode estar incompleta"}
+                    </p>
+                    <p className="text-sm mt-1 mb-3">
+                        {totalCount === 0
+                            ? "Pode haver doses para este dia. Confira a conexão e tente de novo."
+                            : "Não consegui conferir as doses com o servidor."}
+                    </p>
+                    <button onClick={retry} className="h-12 px-5 rounded-full bg-amber-600 text-white text-sm font-bold">
+                        Tentar de novo
+                    </button>
+                </div>
+            )}
+
+            {/* ── Cadastro incompleto ── */}
+            {incompleteMeds.length > 0 && (
+                <div role="alert" className="bg-amber-50 border border-amber-200 text-amber-800 text-sm px-4 py-3 rounded-2xl mb-6 mx-2">
+                    Não consegui criar as doses de <strong>{incompleteMeds.join(", ")}</strong>. Confira o cadastro em Remédios.
                 </div>
             )}
 
             {/* ── Estado vazio ── */}
-            {!error && totalCount === 0 && (
+            {!problem && totalCount === 0 && (
                 <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
                     <div className="w-16 h-16 bg-emerald-50 rounded-full flex items-center justify-center mb-4">
                         <CheckCircle2 size={32} className="text-emerald-500" />
@@ -334,17 +455,10 @@ function MedCard({ log, isPending, isOffline, onToggleDone, demoCaregiverId }: {
     const med = log.medication as any;
     const isInterval = med?.frequency === "interval";
 
-    // Format next dose label for interval meds
-    let nextDoseLabel = "";
-    if (isInterval && med?.next_dose_at) {
-        try {
-            const d = new Date(med.next_dose_at);
-            nextDoseLabel = d.toLocaleString("pt-BR", {
-                day: "2-digit", month: "2-digit",
-                hour: "2-digit", minute: "2-digit",
-            });
-        } catch { /* noop */ }
-    }
+    const nextDoseLabel = log.nextDoseAt?.toLocaleString("pt-BR", {
+        day: "2-digit", month: "2-digit",
+        hour: "2-digit", minute: "2-digit",
+    });
 
     return (
         <Card
@@ -380,14 +494,9 @@ function MedCard({ log, isPending, isOffline, onToggleDone, demoCaregiverId }: {
                         <p className="text-[0.7rem] text-indigo-500 mt-1 font-semibold flex items-center gap-1">
                             <Clock size={10} />
                             A cada {med.interval_hours}h
-                            {!isDone && nextDoseLabel && (
-                                <span className="text-slate-400 font-normal">
+                            {nextDoseLabel && (
+                                <span className={`font-normal ${isDone ? "text-emerald-600" : "text-slate-400"}`}>
                                     {" • "} Próxima: {nextDoseLabel}
-                                </span>
-                            )}
-                            {isDone && (
-                                <span className="text-emerald-500 font-normal">
-                                    {" • "} Próxima atualizada
                                 </span>
                             )}
                         </p>

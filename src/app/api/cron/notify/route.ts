@@ -1,70 +1,80 @@
 import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
+import type { DocumentReference, Firestore, QueryDocumentSnapshot } from "firebase-admin/firestore";
 import { handle, HttpError, isCron } from "@/lib/server/auth";
+import { localDate, localTime } from "@/lib/intervalDoses";
 
 /**
  * POST /api/cron/notify
  * Triggered every minute by an external cron service (e.g. cron-job.org).
- * Finds medication logs due at the current time and sends FCM push notifications
- * to all caregivers in the same group.
+ * Finds the medication logs that became due and were not announced yet, and sends
+ * FCM push notifications to all caregivers in the same group.
  *
  * Authentication:
  *   Header:  Authorization: Bearer <CRON_SECRET>
  *   Without CRON_SECRET configured, every call is refused.
  */
 
-const TZ = "America/Sao_Paulo";
+// Doses due in the last hour that nobody was told about yet are still sent, so a
+// late or less frequent cron does not lose reminders.
+const LOOKBACK_MINUTES = 60;
+// Firestore limits an "in" filter to 30 values
+const IN_LIMIT = 30;
 
-/** Returns { today: "YYYY-MM-DD", currentTime: "HH:MM" } in Brasília local time. */
-function getBrasiliaTime(): { today: string; currentTime: string } {
-    const now = new Date();
+/** Local times ("HH:MM") of the last minutes, grouped by local date. */
+function recentSlots(now = new Date()): Map<string, string[]> {
+    const slots = new Map<string, string[]>();
+    for (let i = 0; i < LOOKBACK_MINUTES; i++) {
+        const minute = new Date(now.getTime() - i * 60_000);
+        const date = localDate(minute);
+        slots.set(date, [...(slots.get(date) ?? []), localTime(minute)]);
+    }
+    return slots;
+}
 
-    const localDateStr = new Intl.DateTimeFormat("sv-SE", {
-        timeZone: TZ,
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit",
-    }).format(now); // → "YYYY-MM-DD"
+async function findDueLogs(db: Firestore): Promise<QueryDocumentSnapshot[]> {
+    const queries = [...recentSlots()].flatMap(([date, times]) => {
+        const chunks = [];
+        for (let i = 0; i < times.length; i += IN_LIMIT) {
+            chunks.push(
+                db.collection("medication_logs")
+                    .where("scheduled_date", "==", date)
+                    .where("scheduled_time", "in", times.slice(i, i + IN_LIMIT))
+                    .where("completed_at", "==", null)
+                    .get()
+            );
+        }
+        return chunks;
+    });
+    return (await Promise.all(queries)).flatMap((snap) => snap.docs).filter((d) => !d.data().notified_at);
+}
 
-    const localTimeStr = new Intl.DateTimeFormat("sv-SE", {
-        timeZone: TZ,
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    }).format(now); // → "HH:MM"
-
-    // "sv-SE" locale occasionally emits "24:MM" at midnight — normalise it
-    return {
-        today: localDateStr,
-        currentTime: localTimeStr === "24:00" ? "00:00" : localTimeStr,
-    };
+/** Reserves the reminder of a dose. False when it was given or already announced meanwhile. */
+function claimReminder(db: Firestore, ref: DocumentReference): Promise<boolean> {
+    return db.runTransaction(async (tx) => {
+        const log = (await tx.get(ref)).data();
+        if (!log || log.completed_at || log.notified_at) return false;
+        tx.update(ref, { notified_at: new Date().toISOString() });
+        return true;
+    });
 }
 
 const notify = handle(async (req) => {
     if (!isCron(req)) throw new HttpError(401, "Unauthorized");
 
     const db = getAdminDb();
-    const { today, currentTime } = getBrasiliaTime();
 
-    console.log(`[cron/notify] Checking at ${today} ${currentTime} (${TZ})`);
+    // ── 1. Pending logs that became due and were not announced yet ──────────
+    const dueLogs = await findDueLogs(db);
 
-    // ── 1. Query pending logs due at this exact minute ──────────────────────
-    const logsSnap = await db
-        .collection("medication_logs")
-        .where("scheduled_date", "==", today)
-        .where("scheduled_time", "==", currentTime)
-        .where("completed_at", "==", null)
-        .get();
-
-    if (logsSnap.empty) {
-        console.log("[cron/notify] No logs due at this minute.");
+    if (dueLogs.length === 0) {
         return NextResponse.json({ ok: true, sent: 0, message: "No notifications due" });
     }
 
-    console.log(`[cron/notify] Found ${logsSnap.size} due log(s).`);
+    console.log(`[cron/notify] Found ${dueLogs.length} due log(s).`);
 
     // ── 2. Collect unique group IDs from the due logs ───────────────────────
-    const groupIds = [...new Set(logsSnap.docs.map((d) => d.data().group_id as string).filter(Boolean))];
+    const groupIds = [...new Set(dueLogs.map((d) => d.data().group_id as string).filter(Boolean))];
 
     if (groupIds.length === 0) {
         console.warn("[cron/notify] Due logs have no group_id set — cannot resolve caregivers.");
@@ -100,11 +110,12 @@ const notify = handle(async (req) => {
     let sentCount = 0;
     const errors: string[] = [];
 
-    for (const logDoc of logsSnap.docs) {
+    for (const logDoc of dueLogs) {
         const tokens = tokensByGroup.get(logDoc.data().group_id) ?? [];
-        if (tokens.length === 0) continue;
+        if (tokens.length === 0 || !(await claimReminder(db, logDoc.ref))) continue;
 
         const log = logDoc.data() as {
+            scheduled_date: string;
             scheduled_time: string;
             medication: { name: string; dosage: string; patient: { name: string } };
         };
@@ -118,14 +129,14 @@ const notify = handle(async (req) => {
             tokens,
             notification: {
                 title: `💊 Hora do remédio: ${medName}`,
-                body: `Dar ${dosage} de ${medName} para ${patientName} agora (${currentTime}).`,
+                body: `Dar ${dosage} de ${medName} para ${patientName}. Horário: ${log.scheduled_time}.`,
             },
             data: {
                 url: "/today",
                 logId: logDoc.id,
                 medicationId: log.medication?.name ?? "",
-                scheduledDate: today,
-                scheduledTime: currentTime,
+                scheduledDate: log.scheduled_date,
+                scheduledTime: log.scheduled_time,
             },
             android: {
                 priority: "high",
@@ -156,9 +167,11 @@ const notify = handle(async (req) => {
             },
         };
 
+        let delivered = 0;
         try {
             const response = await messaging.sendEachForMulticast(message);
-            sentCount += response.successCount;
+            delivered = response.successCount;
+            sentCount += delivered;
 
             if (response.failureCount > 0) {
                 response.responses.forEach((resp, idx) => {
@@ -184,6 +197,8 @@ const notify = handle(async (req) => {
             console.error("[cron/notify] FCM send error:", err.message);
             errors.push(err.message);
         }
+        // Nobody received it: free the reminder for the next run
+        if (delivered === 0) await logDoc.ref.update({ notified_at: null }).catch(() => undefined);
     }
 
     console.log(`[cron/notify] Done. Sent: ${sentCount}, Errors: ${errors.length}`);
@@ -192,7 +207,7 @@ const notify = handle(async (req) => {
     return NextResponse.json({
         ok: true,
         sent: sentCount,
-        dueLogs: logsSnap.size,
+        dueLogs: dueLogs.length,
         errors: errors.length ? errors : undefined,
     });
 });
