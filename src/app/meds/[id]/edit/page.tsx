@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { doc, getDoc, updateDoc, collection, getDocs, query, where } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import { apiFetch } from "@/lib/apiFetch";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { ArrowLeft, Loader2, Plus, Trash2, Calendar } from "lucide-react";
 import { Input } from "@/components/ui/input";
@@ -107,11 +108,7 @@ export default function EditMedPage() {
 
             // 2. Sync medication_logs via server-side API (Admin SDK, no permission issues)
             //    PUT syncs: deletes removed times, updates kept times, creates new times
-            const res = await fetch("/api/logs/generate", {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ medication_id: id }),
-            });
+            const res = await apiFetch("/api/logs/generate", "PUT", { medication_id: id });
 
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));

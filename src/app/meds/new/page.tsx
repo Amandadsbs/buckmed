@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import { apiFetch } from "@/lib/apiFetch";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { collection, getDocs, addDoc, query, orderBy, serverTimestamp, where } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
@@ -125,19 +126,11 @@ export default function NewMedPage() {
             });
 
             if (syncCalendar) {
-                await fetch("/api/calendar/sync", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ medication_id: ref.id }),
-                });
+                await apiFetch("/api/calendar/sync", "POST", { medication_id: ref.id });
             }
 
             // Generate logs — interval meds handled server-side without a times[] loop
-            await fetch("/api/logs/generate", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ medication_id: ref.id }),
-            });
+            await apiFetch("/api/logs/generate", "POST", { medication_id: ref.id });
 
             router.push("/meds");
         } catch (err: any) {

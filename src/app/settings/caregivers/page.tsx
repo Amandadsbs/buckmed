@@ -9,9 +9,10 @@ import {
 } from "lucide-react";
 import {
     doc, setDoc, getDoc, getDocs, collection,
-    query, where, updateDoc, deleteDoc, arrayRemove, serverTimestamp
+    query, where, updateDoc, deleteDoc, serverTimestamp
 } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import { apiJson } from "@/lib/apiFetch";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -201,8 +202,7 @@ export default function CaregiversPage() {
         if (!profile?.active_group || !confirm("Remover este cuidador do grupo?")) return;
         setRemovingUid(uid);
         try {
-            await updateDoc(doc(db, "care_groups", profile.active_group), { members: arrayRemove(uid) });
-            await updateDoc(doc(db, "users", uid), { groups: arrayRemove(profile.active_group) });
+            await apiJson("/api/groups/members", "DELETE", { group_id: profile.active_group, uid });
             setMembers(prev => prev.filter(m => m.uid !== uid));
         } catch (err: any) { alert("Erro ao remover: " + err.message); }
         finally { setRemovingUid(null); }

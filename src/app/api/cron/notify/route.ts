@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
+import { handle, HttpError, isCron } from "@/lib/server/auth";
 
 /**
  * POST /api/cron/notify
@@ -9,8 +10,7 @@ import { getAdminDb } from "@/lib/firebase/admin";
  *
  * Authentication:
  *   Header:  Authorization: Bearer <CRON_SECRET>
- *   — OR —
- *   Query:   ?secret=<CRON_SECRET>
+ *   Without CRON_SECRET configured, every call is refused.
  */
 
 const TZ = "America/Sao_Paulo";
@@ -40,26 +40,8 @@ function getBrasiliaTime(): { today: string; currentTime: string } {
     };
 }
 
-function isAuthorized(req: NextRequest): boolean {
-    const secret = process.env.CRON_SECRET;
-    if (!secret) {
-        console.warn("[cron/notify] CRON_SECRET env var is not set — endpoint is unsecured!");
-        return true;
-    }
-
-    const authHeader = req.headers.get("authorization");
-    if (authHeader === `Bearer ${secret}`) return true;
-
-    const { searchParams } = new URL(req.url);
-    if (searchParams.get("secret") === secret) return true;
-
-    return false;
-}
-
-export async function POST(req: NextRequest) {
-    if (!isAuthorized(req)) {
-        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+const notify = handle(async (req) => {
+    if (!isCron(req)) throw new HttpError(401, "Unauthorized");
 
     const db = getAdminDb();
     const { today, currentTime } = getBrasiliaTime();
@@ -89,22 +71,24 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true, sent: 0, message: "No group_id on due logs" });
     }
 
-    // ── 3. Resolve caregiver FCM tokens from fcm_tokens collection ──────────
-    //    Each document: { caregiver_id, token, group_id?, updated_at }
-    //    We send to every token that belongs to one of the affected groups,
-    //    falling back to ALL tokens when group_id isn't stored on the token.
+    // ── 3. Resolve the devices of each group's members ──────────────────────
+    //    A token only counts for groups its owner belongs to, so a reminder
+    //    never reaches someone outside the group.
+    const groupSnaps = await db.getAll(...groupIds.map((id) => db.collection("care_groups").doc(id)));
     const tokensSnap = await db.collection("fcm_tokens").get();
-    const tokens: string[] = tokensSnap.docs
-        .map((d) => {
-            const data = d.data() as { token?: string; group_id?: string };
-            // Include token if it has no group filter OR belongs to an affected group
-            if (!data.token) return null;
-            if (data.group_id && !groupIds.includes(data.group_id)) return null;
-            return data.token;
-        })
-        .filter((t): t is string => !!t);
+    const tokensByGroup = new Map<string, string[]>();
+    for (const group of groupSnaps) {
+        const members = new Set<string>([...(group.data()?.members ?? []), group.data()?.admin_id].filter(Boolean));
+        tokensByGroup.set(
+            group.id,
+            tokensSnap.docs
+                .map((d) => d.data() as { token?: string; caregiver_id?: string })
+                .filter((t) => t.token && t.caregiver_id && members.has(t.caregiver_id))
+                .map((t) => t.token as string)
+        );
+    }
 
-    if (tokens.length === 0) {
+    if ([...tokensByGroup.values()].every((t) => t.length === 0)) {
         console.warn("[cron/notify] No FCM tokens found for affected groups.");
         return NextResponse.json({ ok: true, sent: 0, message: "No FCM tokens registered" });
     }
@@ -117,6 +101,9 @@ export async function POST(req: NextRequest) {
     const errors: string[] = [];
 
     for (const logDoc of logsSnap.docs) {
+        const tokens = tokensByGroup.get(logDoc.data().group_id) ?? [];
+        if (tokens.length === 0) continue;
+
         const log = logDoc.data() as {
             scheduled_time: string;
             medication: { name: string; dosage: string; patient: { name: string } };
@@ -208,12 +195,9 @@ export async function POST(req: NextRequest) {
         dueLogs: logsSnap.size,
         errors: errors.length ? errors : undefined,
     });
-}
+});
 
-/**
- * GET /api/cron/notify
- * Also accepts GET so cron services that only support GET can trigger this.
- */
-export async function GET(req: NextRequest) {
-    return POST(req);
-}
+export const POST = notify;
+
+/** Also accepts GET so cron services that only support GET can trigger this. */
+export const GET = notify;

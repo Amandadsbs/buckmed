@@ -1,27 +1,18 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
+import { handle, requireId, requireMedication } from "@/lib/server/auth";
 
 /**
  * DELETE /api/meds/delete
  * Cascade-deletes a medication and ALL its associated medication_logs.
  * Uses Admin SDK to bypass Firestore client rules and supports batched deletes.
  */
-export async function DELETE(req: NextRequest) {
-    const { medication_id } = await req.json();
-
-    if (!medication_id || typeof medication_id !== "string") {
-        return NextResponse.json({ error: "medication_id required" }, { status: 400 });
-    }
-
+export const DELETE = handle(async (req) => {
+    const medication_id = requireId((await req.json().catch(() => ({}))).medication_id, "medication_id");
     const db = getAdminDb();
 
-    // 1. Verify the medication exists
-    const medRef = db.collection("medications").doc(medication_id);
-    const medSnap = await medRef.get();
-    if (!medSnap.exists) {
-        // Already gone — still return success so the UI can proceed
-        return NextResponse.json({ ok: true, deleted_logs: 0, note: "medication already deleted" });
-    }
+    // 1. The medication must exist and belong to a group of the signed-in user
+    const medRef = (await requireMedication(req, db, medication_id)).ref;
 
     // 2. Find all associated logs (both pending and completed)
     const logsSnap = await db
@@ -46,4 +37,4 @@ export async function DELETE(req: NextRequest) {
 
     console.log(`[cascade-delete] ✅ Medication ${medication_id} + ${totalLogs} logs deleted`);
     return NextResponse.json({ ok: true, deleted_logs: totalLogs });
-}
+});

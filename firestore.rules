@@ -2,82 +2,106 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Who belongs to a group is decided ONLY by care_groups/{id}.
+    // users/{uid} is written by its owner, so nothing in it grants access.
+
     function isAuthenticated() {
       return request.auth != null;
     }
 
+    function group(groupId) {
+      return get(/databases/$(database)/documents/care_groups/$(groupId)).data;
+    }
+
     function isGroupAdmin(groupId) {
-      return isAuthenticated() &&
-        get(/databases/$(database)/documents/care_groups/$(groupId)).data.admin_id == request.auth.uid;
+      return isAuthenticated() && group(groupId).admin_id == request.auth.uid;
     }
 
     function isGroupMember(groupId) {
-      let uData = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
-      return request.auth != null && groupId != null && (
-        (uData.keys().hasAll(['groups']) && groupId in uData.groups) ||
-        (uData.keys().hasAll(['active_group']) && groupId == uData.active_group)
+      return isAuthenticated() && (
+        request.auth.uid in group(groupId).members ||
+        group(groupId).admin_id == request.auth.uid
       );
+    }
+
+    // Records that belong to a group can never be moved to another one.
+    function keepsGroup() {
+      return request.resource.data.group_id == resource.data.group_id;
     }
 
     // ── Users ──────────────────────────────────────────────────────────────
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow read, write: if isAuthenticated() && request.auth.uid == userId;
     }
 
     // ── Care Groups ────────────────────────────────────────────────────────
+    // Members join and leave through the server (/api/invites, /api/groups).
     match /care_groups/{groupId} {
-      allow read: if isGroupMember(groupId) || (isAuthenticated() && request.auth.uid in resource.data.members);
-      allow create: if isAuthenticated() && request.resource.data.admin_id == request.auth.uid;
-
-      // Admin can update anything; OR any authenticated user can only add
-      // themselves to the members array (for invite acceptance)
-      allow update: if isGroupAdmin(groupId) ||
-        (isAuthenticated() &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members']) &&
-          request.auth.uid in request.resource.data.members);
-
-      allow delete: if isGroupAdmin(groupId);
+      allow get: if isAuthenticated() && (
+        resource == null ||
+        resource.data.admin_id == request.auth.uid ||
+        request.auth.uid in resource.data.members
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.admin_id == request.auth.uid ||
+        request.auth.uid in resource.data.members
+      );
+      allow create: if isAuthenticated() &&
+        groupId == 'group_' + request.auth.uid &&
+        request.resource.data.admin_id == request.auth.uid &&
+        request.resource.data.members == [request.auth.uid];
+      allow update: if isAuthenticated() &&
+        resource.data.admin_id == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']);
+      allow delete: if isAuthenticated() && resource.data.admin_id == request.auth.uid;
     }
 
     // ── Patients ───────────────────────────────────────────────────────────
     match /patients/{patientId} {
-      allow read, update, delete: if isGroupMember(resource.data.get('group_id', ''));
-      allow create: if isGroupMember(request.resource.data.get('group_id', ''));
+      allow read, delete: if isGroupMember(resource.data.group_id);
+      allow create: if isGroupMember(request.resource.data.group_id);
+      allow update: if isGroupMember(resource.data.group_id) && keepsGroup();
     }
 
     // ── Medications ────────────────────────────────────────────────────────
     match /medications/{medId} {
-      allow read, update, delete: if isGroupMember(resource.data.get('group_id', ''));
-      allow create: if isGroupMember(request.resource.data.get('group_id', ''));
+      allow read, delete: if isGroupMember(resource.data.group_id);
+      allow create: if isGroupMember(request.resource.data.group_id);
+      allow update: if isGroupMember(resource.data.group_id) && keepsGroup();
     }
 
     // ── Medication Logs ────────────────────────────────────────────────────
     match /medication_logs/{logId} {
-      allow read, update, delete: if isGroupMember(resource.data.get('group_id', ''));
-      allow create: if isGroupMember(request.resource.data.get('group_id', ''));
+      allow read, delete: if isGroupMember(resource.data.group_id);
+      allow create: if isGroupMember(request.resource.data.group_id);
+      allow update: if isGroupMember(resource.data.group_id) && keepsGroup();
     }
 
-    // ── Group Invites (link-based) ─────────────────────────────────────────
+    // ── Diet ───────────────────────────────────────────────────────────────
+    match /diet_plans/{planId} {
+      allow read, delete: if isGroupMember(resource.data.group_id);
+      allow create: if isGroupMember(request.resource.data.group_id);
+      allow update: if isGroupMember(resource.data.group_id) && keepsGroup();
+    }
+
+    match /diet_logs/{logId} {
+      allow read, delete: if isGroupMember(resource.data.group_id);
+      allow create: if isGroupMember(request.resource.data.group_id);
+      allow update: if isGroupMember(resource.data.group_id) && keepsGroup();
+    }
+
+    // ── Invites ────────────────────────────────────────────────────────────
+    // Only the group admin handles them here. The invited person previews,
+    // accepts or declines through /api/invites, which checks token and e-mail.
     match /group_invites/{inviteId} {
-      allow get: if isAuthenticated();
-      allow list: if isGroupAdmin(resource.data.group_id);
+      allow read, delete: if isGroupAdmin(resource.data.group_id);
       allow create: if isGroupAdmin(request.resource.data.group_id);
-      allow update: if isAuthenticated();
-      allow delete: if isGroupAdmin(resource.data.group_id);
     }
 
-    // ── Pending Invites (email-based) ──────────────────────────────────────
     match /pending_invites/{inviteId} {
-      allow read, delete: if isGroupAdmin(resource.data.group_id) || 
-        (isAuthenticated() && request.auth.token.email != null && resource.data.email == request.auth.token.email);
-        
+      allow read, delete: if isGroupAdmin(resource.data.group_id);
       allow create: if isGroupAdmin(request.resource.data.group_id);
-      
-      // Admin can update, OR invited user can update their own invite
-      allow update: if isGroupAdmin(resource.data.group_id) ||
-        (isAuthenticated() && request.auth.token.email != null && resource.data.email == request.auth.token.email);
-        
-      allow list: if isAuthenticated();
+      allow update: if isGroupAdmin(resource.data.group_id) && keepsGroup();
     }
 
     // ── FCM Tokens ─────────────────────────────────────────────────────────

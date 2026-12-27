@@ -4,6 +4,7 @@ import { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { doc, getDoc } from "firebase/firestore";
+import { apiFetch } from "@/lib/apiFetch";
 import { db } from "@/lib/firebase/client";
 import { ArrowLeft, Pill, Trash2, Loader2, Clock, CalendarDays, FileText, User, Pencil } from "lucide-react";
 
@@ -69,11 +70,7 @@ export default function MedDetailPage() {
         if (!confirm(`Excluir "${med?.name}"? Todos os agendamentos associados também serão removidos.`)) return;
         setDeleting(true);
         try {
-            const res = await fetch("/api/meds/delete", {
-                method: "DELETE",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ medication_id: id }),
-            });
+            const res = await apiFetch("/api/meds/delete", "DELETE", { medication_id: id });
             if (!res.ok) {
                 const body = await res.json().catch(() => ({}));
                 throw new Error(body.error ?? "Falha ao excluir medicamento");

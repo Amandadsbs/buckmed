@@ -2,12 +2,12 @@
 "use client";
 
 import React, { createContext, useContext, useEffect, useState } from "react";
-import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
+import { onAuthStateChanged, sendEmailVerification, User as FirebaseUser } from "firebase/auth";
 import {
-    doc, getDoc, setDoc, updateDoc, arrayUnion,
-    collection, query, where, getDocs, serverTimestamp, deleteDoc
+    doc, getDoc, setDoc, collection, query, where, getDocs
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase/client";
+import { apiJson } from "@/lib/apiFetch";
 import { Loader2, Users, Check, X } from "lucide-react";
 
 interface UserProfile {
@@ -19,11 +19,11 @@ interface UserProfile {
 interface PendingEmailInvite {
     id: string;
     group_id: string;
-    email: string;
-    invited_by: string;
-    name?: string;
-    group_name?: string;
+    group_name: string;
 }
+
+/** "unverified": the e-mail must be confirmed before invites sent to it are shown. */
+export type SyncResult = "found" | "none" | "unverified";
 
 interface AuthContextType {
     user: FirebaseUser | null;
@@ -31,7 +31,7 @@ interface AuthContextType {
     loading: boolean;
     setActiveGroup: (groupId: string) => Promise<void>;
     refreshProfile: () => Promise<void>;
-    syncInvites: () => Promise<boolean>;
+    syncInvites: () => Promise<SyncResult>;
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -40,7 +40,7 @@ const AuthContext = createContext<AuthContextType>({
     loading: true,
     setActiveGroup: async () => { },
     refreshProfile: async () => { },
-    syncInvites: async () => false,
+    syncInvites: async () => "none",
 });
 
 function isInvitePage(): boolean {
@@ -122,43 +122,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [pendingInvites, setPendingInvites] = useState<PendingEmailInvite[]>([]);
     const [isAccepting, setIsAccepting] = useState<string | null>(null);
 
-    const checkPendingInvites = async (email: string) => {
+    const checkPendingInvites = async (): Promise<number> => {
         try {
-            const normalizedEmail = email.toLowerCase().trim();
-            const invSnap = await getDocs(
-                query(
-                    collection(db, "pending_invites"),
-                    where("email", "==", normalizedEmail),
-                    where("status", "==", "pending")
-                )
-            );
-
-            if (invSnap.empty) {
-                setPendingInvites([]);
-                return;
-            }
-
-            const invites: PendingEmailInvite[] = [];
-            for (const docSnap of invSnap.docs) {
-                const data = docSnap.data();
-                
-                let groupName = "Grupo Desconhecido";
-                try {
-                    const gSnap = await getDoc(doc(db, "care_groups", data.group_id));
-                    if (gSnap.exists()) {
-                        groupName = gSnap.data()?.name || groupName;
-                    }
-                } catch (e) {}
-
-                invites.push({
-                    id: docSnap.id,
-                    ...data,
-                    group_name: groupName
-                } as PendingEmailInvite);
-            }
+            const { invites } = await apiJson<{ invites: PendingEmailInvite[] }>("/api/invites");
             setPendingInvites(invites);
+            return invites.length;
         } catch (err: any) {
             console.error("[Auth] Error checking pending invites:", err.message);
+            return 0;
         }
     };
 
@@ -169,8 +140,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 const userProfile = await loadOrCreateProfile(fbUser);
                 setProfile(userProfile);
 
-                if (fbUser.email) {
-                    await checkPendingInvites(fbUser.email);
+                if (fbUser.email && fbUser.emailVerified) {
+                    await checkPendingInvites();
                 }
 
                 // Redirect /login → app
@@ -207,13 +178,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
 
     /**
-     * Manually re-checks pending_invites for the current user's email.
-     * Returns true if there are invites (so Welcome page can show "convite encontrado").
+     * Manually re-checks the invites sent to the current user's e-mail.
+     * An invite only shows up after the e-mail is confirmed, so nobody can
+     * claim it by signing up with someone else's address.
      */
-    const syncInvites = async (): Promise<boolean> => {
-        if (!user?.email) return false;
-        await checkPendingInvites(user.email);
-        return pendingInvites.length > 0;
+    const syncInvites = async (): Promise<SyncResult> => {
+        if (!user?.email) return "none";
+        await user.reload();
+        if (!user.emailVerified) {
+            await sendEmailVerification(user);
+            return "unverified";
+        }
+        await user.getIdToken(true); // the old token still says "not verified"
+        return (await checkPendingInvites()) > 0 ? "found" : "none";
     };
 
     const setActiveGroup = async (groupId: string) => {
@@ -228,20 +205,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         
         setIsAccepting(inviteId);
         try {
-            await updateDoc(doc(db, "care_groups", invite.group_id), {
-                members: arrayUnion(user.uid),
-            });
-
-            await setDoc(doc(db, "users", user.uid), {
-                groups: arrayUnion(invite.group_id),
-                active_group: invite.group_id,
-            }, { merge: true });
-
-            await updateDoc(doc(db, "pending_invites", inviteId), {
-                status: "accepted",
-                accepted_by: user.uid,
-            });
-
+            await apiJson("/api/invites", "POST", { invite_id: inviteId, action: "accept" });
             setPendingInvites(prev => prev.filter(i => i.id !== inviteId));
             await refreshProfile();
 
@@ -260,10 +224,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!user) return;
         setIsAccepting(inviteId); // disable buttons while processing
         try {
-            await updateDoc(doc(db, "pending_invites", inviteId), {
-                status: "rejected",
-                rejected_by: user.uid,
-            });
+            await apiJson("/api/invites", "POST", { invite_id: inviteId, action: "decline" });
             setPendingInvites(prev => prev.filter(i => i.id !== inviteId));
         } catch (err: any) {
             console.error(err);

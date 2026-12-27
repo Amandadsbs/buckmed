@@ -13,9 +13,6 @@ export default function NotificationsSettingsPage() {
     const [shouldInit, setShouldInit] = useState(false);
     const [tokenCount, setTokenCount] = useState<number | null>(null);
     const [revoking, setRevoking] = useState(false);
-    const [testSent, setTestSent] = useState(false);
-    const [testError, setTestError] = useState<string | null>(null);
-    const [testLoading, setTestLoading] = useState(false);
 
     const currentPerm =
         typeof Notification !== "undefined" ? Notification.permission : "default";
@@ -54,34 +51,6 @@ export default function NotificationsSettingsPage() {
             // silently ignore
         } finally {
             setRevoking(false);
-        }
-    };
-
-    const handleTestNotification = async () => {
-        setTestLoading(true);
-        setTestSent(false);
-        setTestError(null);
-        try {
-            const res = await fetch("/api/cron/notify", {
-                method: "POST",
-                headers: {
-                    Authorization: `Bearer ${process.env.NEXT_PUBLIC_CRON_SECRET ?? ""}`,
-                },
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (data.sent > 0) {
-                    setTestSent(true);
-                } else {
-                    setTestError(data.message ?? "Nenhum remédio pendente agora — notificação de teste não enviada.");
-                }
-            } else {
-                setTestError("Falha ao dispara endpoint de notificação.");
-            }
-        } catch {
-            setTestError("Erro de rede ao testar notificação.");
-        } finally {
-            setTestLoading(false);
         }
     };
 
@@ -214,29 +183,6 @@ export default function NotificationsSettingsPage() {
                 </div>
             )}
 
-            {/* Test trigger (dev/admin) */}
-            {process.env.NODE_ENV === "development" && (
-                <div className="rounded-2xl border border-dashed border-indigo-200 bg-indigo-50/40 p-5">
-                    <p className="text-xs font-bold text-indigo-600 mb-1 uppercase tracking-wide">Dev — Testar disparo</p>
-                    <p className="text-xs text-slate-400 mb-3">
-                        Clica no botão abaixo para disparar o endpoint <code>/api/cron/notify</code> agora e verificar se o push chega.
-                    </p>
-                    <button
-                        onClick={handleTestNotification}
-                        disabled={testLoading}
-                        className="h-10 px-4 rounded-xl bg-indigo-600 text-white text-xs font-semibold flex items-center gap-2 hover:bg-indigo-700 transition-colors disabled:opacity-50"
-                    >
-                        <RefreshCw size={13} className={testLoading ? "animate-spin" : ""} />
-                        {testLoading ? "Disparando…" : "Disparar notificação agora"}
-                    </button>
-                    {testSent && (
-                        <p className="text-xs text-green-600 mt-2 font-medium">✅ Notificação enviada com sucesso!</p>
-                    )}
-                    {testError && (
-                        <p className="text-xs text-amber-600 mt-2">{testError}</p>
-                    )}
-                </div>
-            )}
         </div>
     );
 }

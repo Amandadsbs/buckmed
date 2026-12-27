@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
+import { handle, HttpError, isCron } from "@/lib/server/auth";
 
 /**
  * GET /api/meds/active
@@ -8,11 +9,8 @@ import { getAdminDb } from "@/lib/firebase/admin";
  *
  * Requires header: Authorization: Bearer {CRON_SECRET}
  */
-export async function GET(req: NextRequest) {
-    const authHeader = req.headers.get("authorization");
-    if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) {
-        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+export const GET = handle(async (req) => {
+    if (!isCron(req)) throw new HttpError(401, "Unauthorized");
 
     const db = getAdminDb();
     const today = new Date().toISOString().split("T")[0];
@@ -37,4 +35,4 @@ export async function GET(req: NextRequest) {
     });
 
     return NextResponse.json({ ok: true, meds: unique });
-}
+});

@@ -2,8 +2,7 @@
 
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
-import { doc, getDoc, updateDoc, arrayUnion, setDoc } from "firebase/firestore";
-import { db } from "@/lib/firebase/client";
+import { apiFetch, apiJson } from "@/lib/apiFetch";
 import { useAuth } from "@/components/providers/AuthProvider";
 import { Loader2, AlertCircle, CheckCircle2, Users } from "lucide-react";
 
@@ -13,11 +12,10 @@ function InvitePageInner() {
     const searchParams = useSearchParams();
     const router = useRouter();
     const token = searchParams?.get("token");
-    const { user, profile, loading: authLoading, refreshProfile } = useAuth();
+    const { user, profile, loading: authLoading } = useAuth();
 
     const [status, setStatus] = useState<"loading" | "invalid" | "expired" | "already_member" | "ready" | "success">("loading");
     const [groupName, setGroupName] = useState("");
-    const [groupId, setGroupId] = useState("");
     const [actionLoading, setActionLoading] = useState(false);
     const [error, setError] = useState("");
 
@@ -27,51 +25,19 @@ function InvitePageInner() {
 
         const validateToken = async () => {
             try {
-                console.log("[Invite] Validating token:", token);
+                const res = await apiFetch(`/api/invites?token=${encodeURIComponent(token)}`);
+                if (res.status === 410) { setStatus("expired"); return; }
+                if (!res.ok) { setStatus("invalid"); return; }
 
-                const inviteRef = doc(db, "group_invites", token);
-                const inviteSnap = await getDoc(inviteRef);
-
-                if (!inviteSnap.exists()) {
-                    console.warn("[Invite] Token not found in Firestore.");
-                    setStatus("invalid");
-                    return;
-                }
-
-                const inviteData = inviteSnap.data();
-                console.log("[Invite] Invite data:", inviteData);
-
-                // Check expiry or used status
-                const isExpired = inviteData.expires_at && inviteData.expires_at.toDate() < new Date();
-                if (inviteData.status === "used" || isExpired) {
-                    console.warn("[Invite] Token expired or already used.");
-                    setStatus("expired");
-                    return;
-                }
-
-                const gid: string = inviteData.group_id;
-                setGroupId(gid);
-
-                // Already a member?
-                if (profile?.groups?.includes(gid)) {
-                    console.log("[Invite] User is already a member of group:", gid);
+                const { group_id, group_name } = await res.json();
+                if (profile?.groups?.includes(group_id)) {
                     setStatus("already_member");
                     setTimeout(() => router.replace("/today"), 1500);
                     return;
                 }
-
-                // Fetch group info
-                const groupSnap = await getDoc(doc(db, "care_groups", gid));
-                if (groupSnap.exists()) {
-                    setGroupName(groupSnap.data().name);
-                    setStatus("ready");
-                    console.log("[Invite] Ready to join group:", gid, groupSnap.data().name);
-                } else {
-                    console.warn("[Invite] Group not found:", gid);
-                    setStatus("invalid");
-                }
-            } catch (err: any) {
-                console.error("[Invite] Validation error:", err.message);
+                setGroupName(group_name);
+                setStatus("ready");
+            } catch {
                 setStatus("invalid");
             }
         };
@@ -80,56 +46,13 @@ function InvitePageInner() {
     }, [token, authLoading, profile, router]);
 
     const handleAccept = async () => {
-        if (!user || !token || !groupId) return;
+        if (!user || !token) return;
         setActionLoading(true);
         setError("");
 
         try {
-            console.log("[Invite] Accepting invite — User:", user.uid, "→ Group:", groupId);
-
-            // Re-validate the invite is still valid
-            const inviteRef = doc(db, "group_invites", token);
-            const inviteSnap = await getDoc(inviteRef);
-            if (!inviteSnap.exists()) throw new Error("Convite não encontrado.");
-            if (inviteSnap.data().status === "used") throw new Error("Convite já foi utilizado.");
-
-            // 1. Add user to the group's members array
-            await updateDoc(doc(db, "care_groups", groupId), {
-                members: arrayUnion(user.uid),
-            });
-            console.log("[Invite] ✅ Added", user.uid, "to care_groups/", groupId, "members");
-
-            // 2. Update user's profile: add group and set as active
-            const userRef = doc(db, "users", user.uid);
-            const userSnap = await getDoc(userRef);
-
-            if (userSnap.exists()) {
-                await updateDoc(userRef, {
-                    groups: arrayUnion(groupId),
-                    active_group: groupId,
-                });
-            } else {
-                // Brand new user who never had a profile yet
-                await setDoc(userRef, {
-                    id: user.uid,
-                    groups: [groupId],
-                    active_group: groupId,
-                });
-            }
-            console.log("[Invite] ✅ User profile updated — groups includes", groupId);
-
-            // 3. Mark invite as used
-            await updateDoc(inviteRef, {
-                status: "used",
-                used_by: user.uid,
-                used_at: new Date().toISOString(),
-            });
-            console.log("[Invite] ✅ Invite marked as used");
-
-            // 4. Refresh the AuthProvider profile so global state reflects the new group
-            await refreshProfile();
-            console.log("[Invite] ✅ User", user.uid, "successfully bound to Group", groupId);
-
+            // The server checks the invite and adds the user to the group
+            await apiJson("/api/invites", "POST", { token });
             setStatus("success");
             setTimeout(() => { window.location.href = "/today"; }, 1500);
 

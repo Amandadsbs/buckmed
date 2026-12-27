@@ -18,7 +18,7 @@ export default function WelcomePage() {
     const [createError, setCreateError] = useState("");
 
     const [syncing, setSyncing] = useState(false);
-    const [syncResult, setSyncResult] = useState<"idle" | "found" | "not_found">("idle");
+    const [syncResult, setSyncResult] = useState<"idle" | "found" | "not_found" | "unverified" | "error">("idle");
 
     const userEmail = user?.email ?? "";
 
@@ -47,17 +47,19 @@ export default function WelcomePage() {
         setSyncResult("idle");
 
         try {
-            const joined = await syncInvites();
+            const result = await syncInvites();
 
-            if (joined) {
+            if (result === "found") {
                 setSyncResult("found");
                 // Give the user a moment to see the success state, then navigate
                 setTimeout(() => {
                     window.location.href = "/today";
                 }, 1500);
             } else {
-                setSyncResult("not_found");
+                setSyncResult(result === "unverified" ? "unverified" : "not_found");
             }
+        } catch {
+            setSyncResult("error");
         } finally {
             setSyncing(false);
         }
@@ -141,6 +143,16 @@ export default function WelcomePage() {
                             <CheckCircle2 size={16} className="text-emerald-500 shrink-0" />
                             <p className="text-xs text-emerald-700 font-semibold m-0">
                                 Convite encontrado! Redirecionando...
+                            </p>
+                        </div>
+                    )}
+                    {(syncResult === "unverified" || syncResult === "error") && (
+                        <div className="flex items-center gap-2 px-3 py-2.5 mb-3 bg-amber-50 border border-amber-100 rounded-xl">
+                            <AlertCircle size={16} className="text-amber-500 shrink-0" />
+                            <p className="text-xs text-amber-700 m-0">
+                                {syncResult === "unverified"
+                                    ? <>Enviamos um link de confirmação para <strong>{userEmail}</strong>. Abra o link e toque em Verificar Agora de novo.</>
+                                    : "Não foi possível verificar agora. Tente de novo em alguns minutos."}
                             </p>
                         </div>
                     )}

@@ -14,6 +14,7 @@ const messaging = admin.messaging();
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 interface MedicationLog {
+    group_id: string;
     medication_id: string;
     patient_id: string;
     caregiver_id: string | null;
@@ -37,10 +38,10 @@ interface FcmToken {
 /**
  * `sendMedicationReminders`
  *
- * Runs every minute via Cloud Scheduler (cron).
+ * Runs every 30 minutes via Cloud Scheduler (cron).
  * Finds all medication logs due RIGHT NOW (scheduled_date = today AND
  * scheduled_time = current HH:MM AND completed_at = null).
- * Then multicast-pushes FCM notifications to all registered caregiver devices.
+ * Then pushes FCM notifications to the devices of each log's care group.
  *
  * Memory: 256MB  Timeout: 60s  Region: us-central1
  */
@@ -102,16 +103,20 @@ export const sendMedicationReminders = onSchedule(
             return;
         }
 
-        const tokens = tokensSnap.docs.map(
-            (d) => (d.data() as FcmToken).token
-        ).filter(Boolean);
-
-        if (tokens.length === 0) {
-            logger.warn("[sendMedicationReminders] Token list is empty after filter.");
-            return;
+        // A token only counts for groups its owner belongs to
+        const tokensByGroup = new Map<string, string[]>();
+        const groupIds = new Set(logsSnap.docs.map((d) => (d.data() as MedicationLog).group_id).filter(Boolean));
+        for (const groupId of groupIds) {
+            const group = (await db.collection("care_groups").doc(groupId).get()).data();
+            const members = new Set<string>([...(group?.members ?? []), group?.admin_id].filter(Boolean));
+            tokensByGroup.set(
+                groupId,
+                tokensSnap.docs
+                    .map((d) => d.data() as FcmToken)
+                    .filter((t) => t.token && members.has(t.caregiver_id))
+                    .map((t) => t.token)
+            );
         }
-
-        logger.info(`[sendMedicationReminders] Sending to ${tokens.length} device(s).`);
 
         // ── 3. Send a multicast notification per due log ─────────────────────
         let totalSent = 0;
@@ -119,6 +124,8 @@ export const sendMedicationReminders = onSchedule(
 
         for (const logDoc of logsSnap.docs) {
             const log = logDoc.data() as MedicationLog;
+            const tokens = tokensByGroup.get(log.group_id) ?? [];
+            if (tokens.length === 0) continue;
             const medName = log.medication?.name ?? "Medication";
             const dosage = log.medication?.dosage ?? "";
             const patientName = log.medication?.patient?.name ?? "the patient";

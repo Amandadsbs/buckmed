@@ -1,5 +1,6 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { getAdminDb } from "@/lib/firebase/admin";
+import { handle, HttpError, patientNameFor, requireId, requireMedication } from "@/lib/server/auth";
 import { format, addDays, parseISO, differenceInDays, max, min } from "date-fns";
 
 // Maximum days into the future we'll pre-generate logs for open-ended medications
@@ -52,33 +53,21 @@ function buildDateRange(medData: MedData): string[] {
  * POST /api/logs/generate
  * Generates medication_logs for a medication for all days within its date range.
  * Respects start_date and end_date fields. Idempotent — skips existing documents.
+ * Allowed for members of the medication's group and for the cron (CRON_SECRET).
  */
-export async function POST(req: NextRequest) {
-    const { medication_id } = await req.json();
-
-    if (!medication_id) {
-        return NextResponse.json({ error: "medication_id required" }, { status: 400 });
-    }
-
+export const POST = handle(async (req) => {
+    const medication_id = requireId((await req.json().catch(() => ({}))).medication_id, "medication_id");
     const db = getAdminDb();
-
-    const medDoc = await db.collection("medications").doc(medication_id).get();
-    if (!medDoc.exists) {
-        return NextResponse.json({ error: "Medication not found" }, { status: 404 });
-    }
+    const medDoc = await requireMedication(req, db, medication_id, { allowCron: true });
 
     const medData = medDoc.data() as MedData;
 
-    let patientName = "Unknown Patient";
-    if (medData.patient_id) {
-        const patientDoc = await db.collection("patients").doc(medData.patient_id).get();
-        if (patientDoc.exists) {
-            patientName = (patientDoc.data() as { name: string }).name;
-        }
-    }
+    const patientName = await patientNameFor(db, medData);
 
     // ── INTERVAL MEDICATION ─────────────────────────────────────────────────
     if (medData.frequency === "interval" && medData.interval_hours && medData.first_dose_at) {
+        // Under one hour (or negative) the loop below would never end
+        if (!(Number(medData.interval_hours) >= 1)) throw new HttpError(400, "interval_hours must be at least 1");
         const intervalMs = Number(medData.interval_hours) * 3_600_000;
         const endLimit = medData.end_date
             ? new Date(medData.end_date + "T23:59:59")
@@ -168,7 +157,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ ok: true, generated: total, days: dates.length });
-}
+});
 
 /**
  * PUT /api/logs/generate
@@ -178,19 +167,10 @@ export async function POST(req: NextRequest) {
  *   3. Creates new logs for ADDED times or dates (idempotent)
  * Uses Admin SDK — bypasses Firestore client security rules.
  */
-export async function PUT(req: NextRequest) {
-    const { medication_id } = await req.json();
-
-    if (!medication_id) {
-        return NextResponse.json({ error: "medication_id required" }, { status: 400 });
-    }
-
+export const PUT = handle(async (req) => {
+    const medication_id = requireId((await req.json().catch(() => ({}))).medication_id, "medication_id");
     const db = getAdminDb();
-
-    const medDoc = await db.collection("medications").doc(medication_id).get();
-    if (!medDoc.exists) {
-        return NextResponse.json({ error: "Medication not found" }, { status: 404 });
-    }
+    const medDoc = await requireMedication(req, db, medication_id);
 
     const medData = medDoc.data() as MedData;
     const newTimesSet = new Set<string>(medData.times);
@@ -237,13 +217,7 @@ export async function PUT(req: NextRequest) {
     }
 
     // Fetch patient for denormalization
-    let patientName = "Unknown Patient";
-    if (medData.patient_id) {
-        const patientDoc = await db.collection("patients").doc(medData.patient_id).get();
-        if (patientDoc.exists) {
-            patientName = (patientDoc.data() as { name: string }).name;
-        }
-    }
+    const patientName = await patientNameFor(db, medData);
 
     // Create new logs for the full date range (idempotent)
     const dates = buildDateRange(medData);
@@ -286,4 +260,4 @@ export async function PUT(req: NextRequest) {
     }
 
     return NextResponse.json({ ok: true, deleted, updated, created, days: dates.length });
-}
+});
